@@ -137,6 +137,89 @@ export function kokenRoute(videoId: string, totalItems: number): MockRoute {
   };
 }
 
+/** koken ギフト履歴APIの履歴要素。匿名・退会時は supporterId キー自体が欠落する（GIFT_SPIKE_RESULTS 実測） */
+export interface KokenGiftHistory {
+  id: number;
+  supporterId?: number;
+  supporterName: string;
+  supporterThumbnailUrl: string;
+  itemName: string;
+  itemThumbnailUrl: string;
+  point: number;
+  contribution: number;
+  publishedAt: number;
+}
+
+/**
+ * koken ギフト履歴APIの1ページ分を生成する。idは firstId から降順。
+ * i % 3 === 1 は匿名（名無し）、i % 3 === 2 は退会（もういません）としてsupporterIdキーを省く
+ */
+export function kokenGiftHistories(firstId: number, count: number): KokenGiftHistory[] {
+  return Array.from({ length: count }, (_, i) => {
+    const id = firstId - i;
+    const base = {
+      id,
+      supporterThumbnailUrl: "https://example.com/icon.png",
+      itemName: "感謝",
+      itemThumbnailUrl: "https://example.com/item.png",
+      point: 100,
+      contribution: 100,
+      publishedAt: 1796086348,
+    };
+    if (i % 3 === 1) {
+      return { ...base, supporterName: "名無し" };
+    }
+    if (i % 3 === 2) {
+      return { ...base, supporterName: "もういません" };
+    }
+    return { ...base, supporterId: 2000 + i, supporterName: `送信者${id}` };
+  });
+}
+
+/**
+ * koken ギフト履歴APIのモックハンドラを生成する。
+ * totalItems件の履歴をカーソル方式（offsetId）で配信する（idは 20_000_000 から連番降順）。
+ * histories を指定した場合は1ページ目でそれを返して終端とする
+ */
+export function kokenGiftRoute(
+  videoId: string,
+  totalItems: number,
+  histories?: KokenGiftHistory[],
+): MockRoute {
+  const FIRST_ID = 20_000_000;
+  return {
+    origin: KOKEN_ORIGIN,
+    path: `/v1/userperspective/contents/gift/video/${videoId}/histories`,
+    handler: (url) => {
+      if (histories !== undefined) {
+        const page = url.searchParams.get("offsetId") === null ? histories : [];
+        return Response.json({
+          meta: { status: 200 },
+          data: {
+            nextCount: 0,
+            totalPoint: histories.reduce((sum, h) => sum + h.point, 0),
+            histories: page,
+          },
+        });
+      }
+      const offsetIdParam = url.searchParams.get("offsetId");
+      // offsetId は「前ページ最後の履歴id」。次ページはその次のidから始まる（指定id自身は含まない）
+      const nextFirstId = offsetIdParam === null ? FIRST_ID : Number(offsetIdParam) - 1;
+      const remainingAfterCursor = nextFirstId - (FIRST_ID - totalItems);
+      const count = Math.max(0, Math.min(KOKEN_PAGE_SIZE, remainingAfterCursor));
+      return Response.json({
+        meta: { status: 200 },
+        data: {
+          // nextCountはカーソル以降の残件数（実測）
+          nextCount: Math.max(0, remainingAfterCursor - count),
+          totalPoint: totalItems * 100,
+          histories: kokenGiftHistories(nextFirstId, count),
+        },
+      });
+    },
+  };
+}
+
 interface NvapiItem {
   essential: {
     id: string;

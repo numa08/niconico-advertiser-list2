@@ -3,6 +3,7 @@ import { logError } from "./nico/http";
 // キャッシュTTL（仕様: CA-1）
 export const VIDEO_INFO_TTL_SECONDS = 3600;
 export const NICOAD_HISTORY_TTL_SECONDS = 3600;
+export const GIFT_HISTORY_TTL_SECONDS = 3600;
 export const USER_VIDEOS_TTL_SECONDS = 1800;
 
 /** KVに保存する値の形式（仕様: 用語「キャッシュエンベロープ」） */
