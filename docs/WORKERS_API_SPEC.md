@@ -20,8 +20,8 @@ Cloudflare Workers 版バックエンド（`workers/`）が満たすべき要件
 
 ## 用語
 
-- **ニコニコ**: `www.nicovideo.jp`（watchページ）、`api.koken.nicovideo.jp`（広告履歴API）、`nvapi.nicovideo.jp`（ユーザー動画API）の総称
-- **継続カーソル**: 広告履歴を1リクエストで取得しきれない場合に返す `nextOffsetId`。クライアントはこれを `offsetId` パラメータに渡して続きを取得する
+- **ニコニコ**: `www.nicovideo.jp`（watchページ）、`api.koken.nicovideo.jp`（広告履歴API・ギフト履歴API）、`nvapi.nicovideo.jp`（ユーザー動画API）の総称
+- **継続カーソル**: 広告履歴・ギフト履歴を1リクエストで取得しきれない場合に返す `nextOffsetId`。クライアントはこれを `offsetId` パラメータに渡して続きを取得する
 - **キャッシュエンベロープ**: KVに保存する `{ payload, cachedAt }` 形式の値
 
 ---
@@ -103,6 +103,50 @@ Cloudflare Workers 版バックエンド（`workers/`）が満たすべき要件
 - **AH-7**（望ましくない挙動）: もし `videoId` が未指定または空の場合、バックエンドは HTTP 400 を返さなければならない（ボディなし、現行互換）。
 - **AH-8**（望ましくない挙動）: もし `videoId` に英数字以外の文字が含まれる場合、または `offsetId` が正の整数でない場合、バックエンドは HTTP 400 を返さなければならない。
 
+## 3a. ギフト履歴 `GET /api/video/gift-history`（GH）
+
+クエリパラメータ: `videoId`（必須）、`offsetId`（任意、継続カーソル）、`refresh`（任意）
+
+ギフト対応（2026-12 追加）。koken ギフト履歴APIの挙動は [GIFT_SPIKE_RESULTS.md](./GIFT_SPIKE_RESULTS.md) の実測による。
+ページング・遅延・バリデーションの規則は広告履歴（AH）と同じ。
+
+- **GH-1**（イベント駆動）: 有効な `videoId` を受信したとき、バックエンドは koken ギフト履歴API（`https://api.koken.nicovideo.jp/v1/userperspective/contents/gift/video/{videoId}/histories?limit=100`）をカーソル方式（前ページ最後の `id` を `offsetId` に渡す）で順次取得し、HTTP 200 と以下のスキーマのJSONを返さなければならない。
+
+  ```json
+  {
+    "histories": [
+      {
+        "supporterName": "送信者名",
+        "giftHistoryId": 273984092,
+        "itemName": "感謝",
+        "point": 100,
+        "contribution": 100,
+        "publishedAt": 1796086348,
+        "userId": 12345
+      }
+    ],
+    "cachedAt": "2026-12-11T00:00:00Z",
+    "fromCache": false,
+    "nextOffsetId": 273000000
+  }
+  ```
+
+  - フィールド対応: `supporterName` ← `supporterName`（GH-9 の正規化後）、`giftHistoryId` ← `id`、`itemName` ← `itemName`、`point` ← `point`、`contribution` ← `contribution`、`publishedAt` ← `publishedAt`、`userId` ← `supporterId`（キーが欠落している場合または `null` の場合は `null`）
+  - `supporterThumbnailUrl` / `itemThumbnailUrl` は返さない（COM-3）
+  - `nextOffsetId` は未完了時のみ含める（GH-3）
+- **GH-2**（ユビキタス）: バックエンドは、1リクエストで取得する koken ギフト履歴APIのページ数を最大40に制限しなければならない（AH-2 と同じ根拠）。
+- **GH-3**（状態駆動）: ページ数上限に達してもデータの終端（`nextCount <= 0` または空ページ）に達していない間、バックエンドはレスポンスに継続カーソル `nextOffsetId`（最後に取得した履歴の `id`）を含めなければならない。終端に達した場合は `nextOffsetId` を含めてはならない。
+  - 根拠: `nextCount` はカーソル以降の残件数であり、`offsetId` は指定した `id` 自身を含まない（実測）
+- **GH-4**（イベント駆動）: `offsetId` パラメータ付きのリクエストを受信したとき、バックエンドはそのカーソル位置から取得を開始しなければならない。
+- **GH-5**（状態駆動）: koken ギフト履歴APIのページを連続取得する間、バックエンドはページ間に10〜100msのランダムな遅延を挿入しなければならない。
+- **GH-6**（イベント駆動）: 存在しない動画IDを受信したとき、バックエンドは HTTP 200 と空の `histories` を返さなければならない。
+  - 根拠: koken ギフト履歴APIは不存在動画・チャンネル動画（so）にも 200 + 空リストを返す（実測）
+- **GH-7**（望ましくない挙動）: もし `videoId` が未指定または空の場合、バックエンドは HTTP 400 を返さなければならない（ボディなし。AH-7 と同じ）。
+- **GH-8**（望ましくない挙動）: もし `videoId` に英数字以外の文字が含まれる場合、または `offsetId` が正の整数でない場合、バックエンドは HTTP 400 を返さなければならない。
+- **GH-9**（ユビキタス）: バックエンドは、退会ユーザーを表す表示名「もういません」を、匿名送信者の表示名「名無し」に置き換えてレスポンスの `supporterName` に設定しなければならない。それ以外の表示名は変更してはならない。
+  - 根拠: オーナー決定（2026-12-11）。匿名と退会を区別せず同じ表示にする。koken API は両者とも `supporterId` キーを返さず、表示名だけが異なる（実測）
+- **GH-10**（ユビキタス）: バックエンドは、`point` が 0 の履歴（無料ギフト）も除外せずに返さなければならない（除外はフロントエンドの表示設定で行う。FRONTEND_REQUIREMENTS FE-099）。
+
 ## 4. ユーザー動画 `GET /api/user/videos`（UV）
 
 クエリパラメータ: `userId`（必須）、`page`（任意、デフォルト1）、`refresh`（任意）
@@ -142,12 +186,12 @@ Cloudflare Workers 版バックエンド（`workers/`）が満たすべき要件
 
 ## 5. キャッシュ（CA）
 
-- **CA-1**（イベント駆動）: ニコニコからの取得に成功したとき、バックエンドはレスポンスの生成元データをキャッシュエンベロープとしてKVへ書き込まなければならない。TTLは動画情報・広告履歴が1時間、ユーザー動画が30分とする。
+- **CA-1**（イベント駆動）: ニコニコからの取得に成功したとき、バックエンドはレスポンスの生成元データをキャッシュエンベロープとしてKVへ書き込まなければならない。TTLは動画情報・広告履歴・ギフト履歴が1時間、ユーザー動画が30分とする。
 - **CA-2**（状態駆動）: 同一キーのキャッシュがTTL内に存在する間、バックエンドはニコニコへアクセスせずKVから応答し、`fromCache: true` と保存時の `cachedAt` を返さなければならない。
 - **CA-3**（イベント駆動）: `refresh=true` を受信したとき、バックエンドはキャッシュの有無にかかわらずニコニコから再取得し、キャッシュを更新し、`fromCache: false` を返さなければならない。
 - **CA-4**（ユビキタス）: バックエンドは、`fromCache` を実際にキャッシュから応答した場合のみ true にしなければならない。
   - 現行からの変更（修正）: 現行実装は初回取得（キャッシュミス）でも `refresh` 未指定なら `fromCache: true` を返すが、これはバグであり踏襲しない
-- **CA-5**（ユビキタス）: バックエンドは、キャッシュキーを以下の単位で構成しなければならない: 動画情報は `videoId`、広告履歴は `videoId` と `offsetId`（先頭ページは固定値）の組、ユーザー動画は `userId` と `page` の組。
+- **CA-5**（ユビキタス）: バックエンドは、キャッシュキーを以下の単位で構成しなければならない: 動画情報は `videoId`、広告履歴・ギフト履歴はそれぞれ `videoId` と `offsetId`（先頭ページは固定値）の組（両者はキー接頭辞 `nicoad-history:` / `gift-history:` で区別する）、ユーザー動画は `userId` と `page` の組。
 - **CA-6**（望ましくない挙動）: もしニコニコからの取得が失敗した場合、バックエンドは失敗結果や不完全なデータをKVへ書き込んではならない。
 - **CA-7**（望ましくない挙動）: もしKVの読み書きが失敗した場合、バックエンドはエラーにせず、ニコニコからの直接取得によるレスポンス返却を継続しなければならない（キャッシュはベストエフォート）。
 
@@ -181,18 +225,19 @@ Cloudflare Workers 版バックエンド（`workers/`）が満たすべき要件
 
 | 要件ID | テストファイル / 確認方法 |
 |---|---|
-| COM-1 | `video-info.test.ts`, `nicoad-history.test.ts`, `user-videos.test.ts` |
+| COM-1 | `video-info.test.ts`, `nicoad-history.test.ts`, `gift-history.test.ts`, `user-videos.test.ts` |
 | COM-2 | `user-videos.test.ts` |
-| COM-3 | `video-info.test.ts`, `nicoad-history.test.ts`, `user-videos.test.ts`（レスポンスキー集合の厳密一致で検証） |
-| COM-4 | `video-info.test.ts`, `nicoad-history.test.ts`, `user-videos.test.ts` |
+| COM-3 | `video-info.test.ts`, `nicoad-history.test.ts`, `gift-history.test.ts`, `user-videos.test.ts`（レスポンスキー集合の厳密一致で検証） |
+| COM-4 | `video-info.test.ts`, `nicoad-history.test.ts`, `gift-history.test.ts`, `user-videos.test.ts` |
 | COM-5 | 自動テスト対象外（コードレビューで確認。現時点でシークレットは存在しない） |
 | VI-1〜VI-4 | `video-info.test.ts` |
 | VI-5 | 自動テスト対象外（ストリーミング処理は内部実装制約のためコードレビューで確認） |
 | VI-6〜VI-8 | `video-info.test.ts` |
 | AH-1〜AH-8 | `nicoad-history.test.ts`（AH-5は経過時間の下限のみ検証） |
+| GH-1〜GH-10 | `gift-history.test.ts`（GH-5は経過時間の下限のみ検証） |
 | UV-1〜UV-6 | `user-videos.test.ts` |
-| CA-1〜CA-7 | `cache.test.ts`（CA-1のTTLはKV listの`expiration`で検証。CA-5はキー粒度を振る舞いで検証） |
-| NF-1 | `nicoad-history.test.ts` のAH-2テストで部分検証（最悪ケースのfetch回数=40を確認） |
+| CA-1〜CA-7 | `cache.test.ts`（CA-1のTTLはKV listの`expiration`で検証。CA-5はキー粒度を振る舞いで検証。ギフト履歴のキー分離を含む） |
+| NF-1 | `nicoad-history.test.ts` のAH-2テスト・`gift-history.test.ts` のGH-2テストで部分検証（最悪ケースのfetch回数=40を確認） |
 | NF-2 | 自動テスト対象外（KV書き込み回数は実装レビュー、ログはデプロイ後の観測で確認） |
 | NF-3 | `app.test.ts`（onError最終防衛線の500応答と構造化ログのスキーマを検証）、`video-info.test.ts`（fetch例外時の500応答） |
 | NF-4 | 自動テスト対象外。`app.notFound` の `ASSETS` バインディング委譲 + wrangler.jsonc の assets 設定で実装し、フェーズ3の結合確認で検証済み（ナビゲーション/非ナビゲーション直アクセス・未知パス・`/api/*` 404維持） |
