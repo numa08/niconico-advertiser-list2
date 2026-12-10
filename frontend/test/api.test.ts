@@ -1,8 +1,13 @@
 // 対応仕様: docs/FRONTEND_REQUIREMENTS.md
-//   FE-070a（継続カーソルのループ取得）、FE-077c（複数チャンクのキャッシュ情報集約）
+//   FE-070a（継続カーソルのループ取得。広告履歴・ギフト履歴）、FE-077c（複数チャンクのキャッシュ情報集約）
 //   FE-033a（AbortSignalの伝播）、FE-140〜FE-144（API呼び出し・エラーメッセージ）
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { fetchNicoadHistory, fetchUserVideos, fetchVideoInfo } from "../src/lib/api";
+import {
+  fetchGiftHistory,
+  fetchNicoadHistory,
+  fetchUserVideos,
+  fetchVideoInfo,
+} from "../src/lib/api";
 
 interface RecordedCall {
   url: URL;
@@ -208,6 +213,148 @@ describe("fetchNicoadHistory", () => {
     if (result.ok) throw new Error("expected error");
     expect(result.status).toBe(503);
     expect(result.message).toBe("広告履歴の取得に失敗しました: Service Unavailable");
+  });
+});
+
+describe("fetchGiftHistory", () => {
+  function giftChunk(
+    entries: { name: string; point: number }[],
+    options: { cachedAt: string; fromCache: boolean; nextOffsetId?: number },
+  ) {
+    return {
+      histories: entries.map((entry, i) => ({
+        supporterName: entry.name,
+        giftHistoryId: 1000 - i,
+        itemName: "感謝",
+        point: entry.point,
+        contribution: entry.point,
+        publishedAt: 1796086348,
+        userId: null,
+      })),
+      cachedAt: options.cachedAt,
+      fromCache: options.fromCache,
+      ...(options.nextOffsetId !== undefined ? { nextOffsetId: options.nextOffsetId } : {}),
+    };
+  }
+
+  it("FE-070a/FE-141/FE-142: /api/video/gift-history をループ取得し、supporterNameとpointを受信順に結合する", async () => {
+    const calls = mockFetch((url) =>
+      url.searchParams.get("offsetId") === null
+        ? Response.json(
+            giftChunk(
+              [
+                { name: "A", point: 100 },
+                { name: "名無し", point: 0 },
+              ],
+              { cachedAt: "2026-12-11T01:00:00Z", fromCache: false, nextOffsetId: 700 },
+            ),
+          )
+        : Response.json(
+            giftChunk([{ name: "C", point: 500 }], {
+              cachedAt: "2026-12-11T01:00:05Z",
+              fromCache: false,
+            }),
+          ),
+    );
+
+    const result = await fetchGiftHistory("sm9");
+    if (!result.ok) throw new Error("expected ok");
+    expect(calls.length).toBe(2);
+    expect(calls[0]!.url.pathname).toBe("/api/video/gift-history");
+    expect(calls[0]!.url.searchParams.get("videoId")).toBe("sm9");
+    expect(calls[0]!.url.searchParams.get("offsetId")).toBeNull();
+    expect(calls[1]!.url.searchParams.get("offsetId")).toBe("700");
+    // 消費するフィールドは supporterName と point のみ（FE-142）
+    expect(result.data.histories).toEqual([
+      { supporterName: "A", point: 100 },
+      { supporterName: "名無し", point: 0 },
+      { supporterName: "C", point: 500 },
+    ]);
+  });
+
+  it("FE-070a: refresh指定はループ中の全リクエストに引き継ぐ", async () => {
+    const calls = mockFetch((url) =>
+      url.searchParams.get("offsetId") === null
+        ? Response.json(
+            giftChunk([{ name: "A", point: 1 }], {
+              cachedAt: "c1",
+              fromCache: false,
+              nextOffsetId: 10,
+            }),
+          )
+        : Response.json(giftChunk([{ name: "B", point: 1 }], { cachedAt: "c2", fromCache: false })),
+    );
+
+    await fetchGiftHistory("sm9", { refresh: true });
+    expect(calls.length).toBe(2);
+    for (const call of calls) {
+      expect(call.url.searchParams.get("refresh")).toBe("true");
+    }
+  });
+
+  it("FE-070a: 継続リクエストは最大25回で打ち切る", async () => {
+    const calls = mockFetch(() =>
+      Response.json(
+        giftChunk([{ name: "X", point: 1 }], { cachedAt: "c", fromCache: false, nextOffsetId: 1 }),
+      ),
+    );
+
+    const result = await fetchGiftHistory("sm9");
+    expect(result.ok).toBe(true);
+    expect(calls.length).toBe(25);
+  });
+
+  it("FE-077c: cachedAtは全チャンク中最古、fromCacheは全チャンクが真の場合のみ真", async () => {
+    mockFetch((url) =>
+      url.searchParams.get("offsetId") === null
+        ? Response.json(
+            giftChunk([{ name: "A", point: 1 }], {
+              cachedAt: "2026-12-11T01:00:00Z",
+              fromCache: true,
+              nextOffsetId: 10,
+            }),
+          )
+        : Response.json(
+            giftChunk([{ name: "B", point: 1 }], {
+              cachedAt: "2026-12-10T23:00:00Z",
+              fromCache: false,
+            }),
+          ),
+    );
+
+    const result = await fetchGiftHistory("sm9");
+    if (!result.ok) throw new Error("expected ok");
+    expect(result.data.cachedAt).toBe("2026-12-10T23:00:00Z");
+    expect(result.data.fromCache).toBe(false);
+  });
+
+  it("FE-033a: AbortSignalをfetchへ伝播する", async () => {
+    const calls = mockFetch(() =>
+      Response.json(giftChunk([], { cachedAt: "c", fromCache: false })),
+    );
+    const controller = new AbortController();
+
+    await fetchGiftHistory("sm9", { signal: controller.signal });
+    expect(calls[0]!.signal).toBe(controller.signal);
+  });
+
+  it("FE-144: エラーステータス時のメッセージは「ギフト履歴の取得に失敗しました: {statusText}」", async () => {
+    mockFetch(() => new Response("err", { status: 503, statusText: "Service Unavailable" }));
+
+    const result = await fetchGiftHistory("sm9");
+    if (result.ok) throw new Error("expected error");
+    expect(result.status).toBe(503);
+    expect(result.message).toBe("ギフト履歴の取得に失敗しました: Service Unavailable");
+  });
+
+  it("FE-144: 例外発生時のメッセージは「エラーが発生しました: {例外メッセージ}」", async () => {
+    mockFetch(() => {
+      throw new Error("network down");
+    });
+
+    const result = await fetchGiftHistory("sm9");
+    if (result.ok) throw new Error("expected error");
+    expect(result.message).toBe("エラーが発生しました: network down");
   });
 });
 

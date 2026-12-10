@@ -15,14 +15,18 @@ export interface NicoadHistoryItem {
   contribution: number;
 }
 
-/** 継続カーソル（FE-070a）を辿って結合した広告履歴の最終結果 */
-export interface NicoadHistoryResult {
-  histories: NicoadHistoryItem[];
-  /** 全チャンク中最古のcachedAt（FE-077c） */
-  cachedAt: string | null;
-  /** 全チャンクがキャッシュ応答だった場合のみtrue（FE-077c） */
-  fromCache: boolean;
+/** ギフト履歴1件のうちフロントが消費するフィールド（FE-142） */
+export interface GiftHistoryItem {
+  /** 退会者もバックエンドで「名無し」に正規化済み（WORKERS_API_SPEC GH-9） */
+  supporterName: string;
+  point: number;
 }
+
+/** 継続カーソル（FE-070a）を辿って結合した広告履歴の最終結果 */
+export type NicoadHistoryResult = HistoryResult<NicoadHistoryItem>;
+
+/** 継続カーソル（FE-070a）を辿って結合したギフト履歴の最終結果 */
+export type GiftHistoryResult = HistoryResult<GiftHistoryItem>;
 
 export interface UserVideo {
   videoId: string;
@@ -102,11 +106,21 @@ export async function fetchVideoInfo(
   }
 }
 
-interface NicoadHistoryChunkResponse {
-  histories: { advertiserName: string; contribution: number }[];
+/** 継続カーソル方式の履歴APIに共通するチャンクレスポンス（広告履歴・ギフト履歴） */
+interface HistoryChunkResponse<Raw> {
+  histories: Raw[];
   cachedAt?: string | null;
   fromCache?: boolean;
   nextOffsetId?: number;
+}
+
+/** 継続カーソル（FE-070a）を辿って結合した履歴の最終結果 */
+export interface HistoryResult<Item> {
+  histories: Item[];
+  /** 全チャンク中最古のcachedAt（FE-077c） */
+  cachedAt: string | null;
+  /** 全チャンクがキャッシュ応答だった場合のみtrue（FE-077c） */
+  fromCache: boolean;
 }
 
 /** ISO8601文字列として古い方を返す。パースできない場合は辞書順で比較する（FE-077でも使用） */
@@ -122,15 +136,19 @@ export function olderCachedAt(a: string | null, b: string): string {
 }
 
 /**
- * 広告履歴を全件取得する。
+ * 継続カーソル方式の履歴APIを全件取得する。
  * nextOffsetIdが返る間はoffsetIdを付与して繰り返し取得し、historiesを受信順に結合する
  * （FE-070a。refresh指定は全リクエストへ引き継ぎ、継続リクエストは最大25回で打ち切る）
  */
-export async function fetchNicoadHistory(
+async function fetchAllHistoryChunks<Raw, Item>(
+  path: string,
   videoId: string,
-  options: FetchOptions = {},
-): Promise<ApiResult<NicoadHistoryResult>> {
-  const histories: NicoadHistoryItem[] = [];
+  options: FetchOptions,
+  mapItem: (raw: Raw) => Item,
+  /** エラーメッセージの対象名（FE-144。例: "広告履歴"） */
+  label: string,
+): Promise<ApiResult<HistoryResult<Item>>> {
+  const histories: Item[] = [];
   let oldest: string | null = null;
   let allFromCache = true;
   let offsetId: number | undefined;
@@ -144,19 +162,17 @@ export async function fetchNicoadHistory(
       if (options.refresh === true) {
         params.set("refresh", "true");
       }
-      const res = await fetch(`/api/video/nicoad-history?${params.toString()}`, {
-        signal: options.signal,
-      });
+      const res = await fetch(`${path}?${params.toString()}`, { signal: options.signal });
       if (!res.ok) {
         return {
           ok: false,
           status: res.status,
-          message: `広告履歴の取得に失敗しました: ${res.statusText}`,
+          message: `${label}の取得に失敗しました: ${res.statusText}`,
         };
       }
-      const body = (await res.json()) as NicoadHistoryChunkResponse;
+      const body = (await res.json()) as HistoryChunkResponse<Raw>;
       for (const item of body.histories) {
-        histories.push({ advertiserName: item.advertiserName, contribution: item.contribution });
+        histories.push(mapItem(item));
       }
       if (body.cachedAt !== undefined && body.cachedAt !== null) {
         oldest = olderCachedAt(oldest, body.cachedAt);
@@ -171,6 +187,34 @@ export async function fetchNicoadHistory(
   } catch (error) {
     return exceptionResult(error);
   }
+}
+
+/** 広告履歴を全件取得する（FE-070a, FE-142, FE-144） */
+export function fetchNicoadHistory(
+  videoId: string,
+  options: FetchOptions = {},
+): Promise<ApiResult<NicoadHistoryResult>> {
+  return fetchAllHistoryChunks<NicoadHistoryItem, NicoadHistoryItem>(
+    "/api/video/nicoad-history",
+    videoId,
+    options,
+    (item) => ({ advertiserName: item.advertiserName, contribution: item.contribution }),
+    "広告履歴",
+  );
+}
+
+/** ギフト履歴を全件取得する（FE-070a, FE-142, FE-144） */
+export function fetchGiftHistory(
+  videoId: string,
+  options: FetchOptions = {},
+): Promise<ApiResult<GiftHistoryResult>> {
+  return fetchAllHistoryChunks<GiftHistoryItem, GiftHistoryItem>(
+    "/api/video/gift-history",
+    videoId,
+    options,
+    (item) => ({ supporterName: item.supporterName, point: item.point }),
+    "ギフト履歴",
+  );
 }
 
 interface UserVideosResponse {
