@@ -60,7 +60,7 @@ export function HomePage() {
       <div className="content-narrow">
         <h1 className="page-title">ニコニコ動画 広告主リスト取得</h1>
         <p className="page-description">
-          動画URLまたは動画IDを入力すると、広告主のリストを整形して表示します。感謝メッセージの作成などにご利用ください。
+          動画URLまたは動画IDを入力すると、広告主・ギフト送信者のリストを整形して表示します。感謝メッセージの作成などにご利用ください。
         </p>
         {/* 検索フォームは投稿者IDの設定有無にかかわらず常に表示する（FE-031） */}
         <div className="card">

@@ -1,16 +1,18 @@
-// 広告主リストページ（仕様: FRONTEND_REQUIREMENTS.md FE-070〜FE-097, FE-005）
+// 広告主・ギフト送信者リストページ（仕様: FRONTEND_REQUIREMENTS.md FE-070〜FE-099, FE-005）
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useNavigate, useParams } from "react-router";
 import { ErrorBox } from "../components/ErrorBox";
 import { VideoSearchForm } from "../components/VideoSearchForm";
 import {
+  type ApiResult,
+  fetchGiftHistory,
   fetchNicoadHistory,
   fetchVideoInfo,
+  type GiftHistoryResult,
   type NicoadHistoryResult,
-  olderCachedAt,
   type VideoInfo,
 } from "../lib/api";
-import { formatDateTimeYmdHms } from "../lib/dateFormat";
+import { cacheDisplay } from "../lib/cacheDisplay";
 import {
   DEFAULT_NAME_SEPARATOR_OPTION,
   DISPLAY_FORMATS,
@@ -24,44 +26,29 @@ import {
   resolveHonorific,
   resolveNameSeparator,
 } from "../lib/formatAdvertiserList";
+import {
+  DEFAULT_SUPPORTER_TARGET,
+  SUPPORTER_TARGETS,
+  type SupporterTarget,
+  selectSupporterNames,
+  targetIncludesGifts,
+} from "../lib/supporterNames";
 
-/** キャッシュ表示（FE-077〜FE-077c）の算出 */
-function cacheDisplay(
-  info: VideoInfo | null,
-  history: NicoadHistoryResult | null,
-): { label: string; datetime: string } | null {
-  const entries = [info, history].filter(
-    (entry): entry is VideoInfo | NicoadHistoryResult => entry !== null && entry.cachedAt !== null,
-  );
-  if (entries.length === 0) {
-    return null;
-  }
-  let oldest: string | null = null;
-  for (const entry of entries) {
-    if (entry.cachedAt !== null) {
-      oldest = olderCachedAt(oldest, entry.cachedAt);
-    }
-  }
-  if (oldest === null) {
-    return null;
-  }
-  // cachedAtがnullの側はfromCacheを偽として扱う（FE-077a）
-  const infoFromCache = info !== null && info.cachedAt !== null && info.fromCache;
-  const historyFromCache = history !== null && history.cachedAt !== null && history.fromCache;
-  const label = infoFromCache && historyFromCache ? "利用中" : "更新済";
-  return { label, datetime: formatDateTimeYmdHms(oldest) };
-}
+type FailedResult = Extract<ApiResult<unknown>, { ok: false }>;
 
 export function AdvertisersPage() {
   const { videoId } = useParams<{ videoId: string }>();
   const navigate = useNavigate();
   const [info, setInfo] = useState<VideoInfo | null>(null);
   const [history, setHistory] = useState<NicoadHistoryResult | null>(null);
+  const [giftHistory, setGiftHistory] = useState<GiftHistoryResult | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // 表示設定（FE-090〜FE-097）
+  // 表示設定（FE-090〜FE-099）
+  const [target, setTarget] = useState<SupporterTarget>(DEFAULT_SUPPORTER_TARGET);
+  const [excludeZeroPointGifts, setExcludeZeroPointGifts] = useState(false);
   const [honorific, setHonorific] = useState<HonorificOption>("様");
   const [customHonorific, setCustomHonorific] = useState("");
   const [nameSeparator, setNameSeparator] = useState<NameSeparatorOption>(
@@ -76,25 +63,24 @@ export function AdvertisersPage() {
       if (videoId === undefined) {
         return;
       }
-      // 両APIを並列に発行し、両方の完了（広告履歴は全チャンク）を待つ（FE-070, FE-070a, FE-075）
-      const [infoResult, historyResult] = await Promise.all([
+      // 3つのAPIを並列に発行し、すべての完了（履歴は全チャンク）を待つ（FE-070, FE-070a, FE-075）
+      const [infoResult, historyResult, giftResult] = await Promise.all([
         fetchVideoInfo(videoId, { refresh }),
         fetchNicoadHistory(videoId, { refresh }),
+        fetchGiftHistory(videoId, { refresh }),
       ]);
       if (!isActive()) {
         return;
       }
+      const results = [infoResult, historyResult, giftResult];
       // いずれかが404なら/404へ遷移する（FE-005, FE-072）
-      if (
-        (!infoResult.ok && infoResult.status === 404) ||
-        (!historyResult.ok && historyResult.status === 404)
-      ) {
+      if (results.some((result) => !result.ok && result.status === 404)) {
         navigate("/404");
         return;
       }
-      // 404以外のエラーは"; "で連結して表示する（FE-073）
-      const messages = [infoResult, historyResult]
-        .filter((result): result is { ok: false; status: number; message: string } => !result.ok)
+      // 404以外のエラーは"; "で連結して表示する（FE-073）。成功した側の表示は維持する（FE-082a）
+      const messages = results
+        .filter((result): result is FailedResult => !result.ok)
         .map((result) => result.message);
       setError(messages.length > 0 ? messages.join("; ") : null);
       if (infoResult.ok) {
@@ -102,6 +88,9 @@ export function AdvertisersPage() {
       }
       if (historyResult.ok) {
         setHistory(historyResult.data);
+      }
+      if (giftResult.ok) {
+        setGiftHistory(giftResult.data);
       }
     },
     [videoId, navigate],
@@ -112,6 +101,7 @@ export function AdvertisersPage() {
     setLoading(true);
     setInfo(null);
     setHistory(null);
+    setGiftHistory(null);
     setError(null);
     void load(false, () => active).finally(() => {
       if (active) {
@@ -128,23 +118,30 @@ export function AdvertisersPage() {
     void load(true, () => true).finally(() => setRefreshing(false));
   };
 
-  const advertiserNames = useMemo(
-    () => (history === null ? [] : history.histories.map((item) => item.advertiserName)),
-    [history],
+  // 対象（広告主/ギフト送信者/両方）と0pt除外から整形対象の名前配列を組み立てる（FE-098, FE-099, FE-111）
+  const supporterNames = useMemo(
+    () =>
+      selectSupporterNames(
+        history?.histories ?? null,
+        giftHistory?.histories ?? null,
+        target,
+        excludeZeroPointGifts,
+      ),
+    [history, giftHistory, target, excludeZeroPointGifts],
   );
 
   // 表示設定の変更は再取得せず即座に反映する（FE-095）
   const formattedList = useMemo(
     () =>
       formatAdvertiserList(
-        advertiserNames,
+        supporterNames,
         displayFormat,
         resolveHonorific(honorific, customHonorific),
         resolveNameSeparator(nameSeparator, customNameSeparator),
         parseCharsPerLine(charsPerLineInput),
       ),
     [
-      advertiserNames,
+      supporterNames,
       displayFormat,
       honorific,
       customHonorific,
@@ -160,14 +157,21 @@ export function AdvertisersPage() {
     [history],
   );
 
-  const cache = cacheDisplay(info, history);
-  const hasAnyData = info !== null || history !== null;
+  const totalGiftPoint = useMemo(
+    () =>
+      giftHistory === null ? 0 : giftHistory.histories.reduce((sum, item) => sum + item.point, 0),
+    [giftHistory],
+  );
+
+  const cache = cacheDisplay([info, history, giftHistory]);
+  const hasAnyData = info !== null || history !== null || giftHistory !== null;
+  const hasAnyHistory = history !== null || giftHistory !== null;
 
   return (
     <div className="content-narrow">
       <h1 className="page-title">ニコニコ動画 広告主リスト取得</h1>
       <p className="page-description">
-        動画URLまたは動画IDを入力すると、広告主のリストを整形して表示します。感謝メッセージの作成などにご利用ください。
+        動画URLまたは動画IDを入力すると、広告主・ギフト送信者のリストを整形して表示します。感謝メッセージの作成などにご利用ください。
       </p>
       <div className="card">
         {/* 検索フォームの初期値は現在のvideoId（FE-080） */}
@@ -209,20 +213,58 @@ export function AdvertisersPage() {
         </section>
       )}
 
-      {history !== null && (
+      {hasAnyHistory && (
         <section className="card">
-          <h2>広告主リスト</h2>
+          <h2>広告主・ギフト送信者リスト</h2>
           <div className="stats-row">
-            <span>
-              広告件数: <strong>{history.histories.length}</strong>
-            </span>
-            <span>
-              総貢献度: <strong>{totalContribution}</strong>pt
-            </span>
+            {history !== null && (
+              <>
+                <span>
+                  広告件数: <strong>{history.histories.length}</strong>
+                </span>
+                <span>
+                  総貢献度: <strong>{totalContribution}</strong>pt
+                </span>
+              </>
+            )}
+            {giftHistory !== null && (
+              <>
+                <span>
+                  ギフト件数: <strong>{giftHistory.histories.length}</strong>
+                </span>
+                <span>
+                  ギフト総ポイント: <strong>{totalGiftPoint}</strong>pt
+                </span>
+              </>
+            )}
           </div>
 
           <h2>表示設定</h2>
           <div className="settings-grid">
+            <label>
+              対象:
+              <select
+                className="select-input"
+                value={target}
+                onChange={(event) => setTarget(event.target.value as SupporterTarget)}
+              >
+                {SUPPORTER_TARGETS.map((option) => (
+                  <option key={option} value={option}>
+                    {option}
+                  </option>
+                ))}
+              </select>
+            </label>
+            {targetIncludesGifts(target) && (
+              <label>
+                <input
+                  type="checkbox"
+                  checked={excludeZeroPointGifts}
+                  onChange={(event) => setExcludeZeroPointGifts(event.target.checked)}
+                />
+                0ptのギフトを除外
+              </label>
+            )}
             <label>
               敬称:
               <select
