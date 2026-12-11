@@ -1,5 +1,5 @@
 // 対応仕様: docs/WORKERS_API_SPEC.md
-//   CA-1〜CA-7（キャッシュ要件）
+//   CA-1〜CA-7（キャッシュ要件。ギフト履歴 /api/video/gift-history 分を含む）
 //   注: CA-5のキー粒度は内部実装に踏み込まず「キャッシュが別単位で管理される」振る舞いで検証する
 import { reset } from "cloudflare:test";
 import { env } from "cloudflare:workers";
@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { app } from "../src/app";
 import {
   expectJson,
+  kokenGiftRoute,
   kokenRoute,
   mockNicoFetch,
   NVAPI_ORIGIN,
@@ -24,6 +25,7 @@ afterEach(async () => {
 
 const VIDEO_INFO_TTL_SECONDS = 3600;
 const USER_VIDEOS_TTL_SECONDS = 1800;
+const GIFT_HISTORY_TTL_SECONDS = 3600;
 
 function watchRoute(videoId: string) {
   return {
@@ -131,6 +133,55 @@ describe("キャッシュ", () => {
     );
     expect(res.status).toBe(200);
     expect(recorded.length).toBeGreaterThan(fetchCountAfterFirst);
+  });
+
+  it("CA-1: 取得成功時にKVへTTL付きで書き込む（ギフト履歴: 1時間）", async () => {
+    mockNicoFetch([kokenGiftRoute("sm400010", 3)]);
+
+    await app.request("/api/video/gift-history?videoId=sm400010", {}, env);
+    const list = await env.NICO_CACHE.list();
+    expect(list.keys.length).toBe(1);
+    const expiration = list.keys[0]!.expiration;
+    expect(expiration).toBeDefined();
+    const nowSeconds = Date.now() / 1000;
+    expect(expiration!).toBeGreaterThanOrEqual(nowSeconds + GIFT_HISTORY_TTL_SECONDS - 120);
+    expect(expiration!).toBeLessThanOrEqual(nowSeconds + GIFT_HISTORY_TTL_SECONDS + 120);
+  });
+
+  it("CA-2/CA-4: ギフト履歴も2回目はニコニコへ再アクセスせずfromCache=trueで応答する", async () => {
+    const recorded = mockNicoFetch([kokenGiftRoute("sm400011", 3)]);
+
+    const first = await expectJson(
+      await app.request("/api/video/gift-history?videoId=sm400011", {}, env),
+    );
+    expect(first.fromCache).toBe(false);
+    const fetchCountAfterFirst = recorded.length;
+
+    const second = await expectJson(
+      await app.request("/api/video/gift-history?videoId=sm400011", {}, env),
+    );
+    expect(second.fromCache).toBe(true);
+    expect(recorded.length).toBe(fetchCountAfterFirst);
+    expect(second.histories).toEqual(first.histories);
+  });
+
+  it("CA-5: 同じ動画の広告履歴とギフト履歴は別々のキャッシュ単位で管理される", async () => {
+    const recorded = mockNicoFetch([kokenRoute("sm400012", 3), kokenGiftRoute("sm400012", 3)]);
+
+    await app.request("/api/video/nicoad-history?videoId=sm400012", {}, env);
+    const fetchCountAfterNicoad = recorded.length;
+
+    // 広告履歴のキャッシュがあってもギフト履歴は新たに取得する
+    const gift = await expectJson(
+      await app.request("/api/video/gift-history?videoId=sm400012", {}, env),
+    );
+    expect(gift.fromCache).toBe(false);
+    expect(recorded.length).toBeGreaterThan(fetchCountAfterNicoad);
+    expect((gift.histories as Record<string, unknown>[])[0]!.giftHistoryId).toBeDefined();
+
+    // それぞれがキャッシュされ、KVのキーは2つになる
+    const list = await env.NICO_CACHE.list();
+    expect(list.keys.length).toBe(2);
   });
 
   it("CA-5: ユーザー動画のキャッシュは(userId, page)単位で管理される", async () => {

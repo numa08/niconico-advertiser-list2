@@ -1,12 +1,15 @@
 import type { ErrorHandler } from "hono";
 import { Hono } from "hono";
 import {
+  GIFT_HISTORY_TTL_SECONDS,
   NICOAD_HISTORY_TTL_SECONDS,
   USER_VIDEOS_TTL_SECONDS,
   VIDEO_INFO_TTL_SECONDS,
   withCache,
 } from "./cache";
+import { fetchGiftHistoryChunk } from "./nico/gift";
 import { logError, VideoNotFoundError } from "./nico/http";
+import type { KokenHistoryChunk } from "./nico/koken";
 import { fetchNicoadHistoryChunk } from "./nico/nicoad";
 import { fetchUserVideos } from "./nico/nvapi";
 import { fetchVideoInfo } from "./nico/watchPage";
@@ -86,40 +89,72 @@ app.get("/api/video/info", async (c) => {
   }
 });
 
-// 仕様: AH-1〜AH-8
-app.get("/api/video/nicoad-history", async (c) => {
-  const videoId = c.req.query("videoId");
-  if (videoId === undefined || videoId === "" || !VIDEO_ID_PATTERN.test(videoId)) {
-    return c.body(null, 400);
-  }
-  const offsetIdParam = c.req.query("offsetId");
-  if (offsetIdParam !== undefined && !POSITIVE_INT_PATTERN.test(offsetIdParam)) {
-    return c.body(null, 400);
-  }
-  const offsetId = offsetIdParam === undefined ? undefined : Number(offsetIdParam);
-  const refresh = c.req.query("refresh") === "true";
+/**
+ * koken履歴（継続カーソル方式）エンドポイントの共通ハンドラを登録する。
+ * 広告履歴（AH-1〜AH-8）とギフト履歴（GH-1〜GH-8）でバリデーション・キャッシュ・応答形式は同じ
+ */
+function registerKokenHistoryRoute<Item>(options: {
+  path: string;
+  /** キャッシュキー接頭辞（CA-5。広告とギフトで分ける） */
+  cacheKeyPrefix: string;
+  ttlSeconds: number;
+  loader: (videoId: string, offsetId: number | undefined) => Promise<KokenHistoryChunk<Item>>;
+  /** 構造化ログ（NF-3）の context */
+  logContext: string;
+}): void {
+  const { path, cacheKeyPrefix, ttlSeconds, loader, logContext } = options;
+  app.get(path, async (c) => {
+    const videoId = c.req.query("videoId");
+    if (videoId === undefined || videoId === "" || !VIDEO_ID_PATTERN.test(videoId)) {
+      return c.body(null, 400);
+    }
+    const offsetIdParam = c.req.query("offsetId");
+    if (offsetIdParam !== undefined && !POSITIVE_INT_PATTERN.test(offsetIdParam)) {
+      return c.body(null, 400);
+    }
+    const offsetId = offsetIdParam === undefined ? undefined : Number(offsetIdParam);
+    const refresh = c.req.query("refresh") === "true";
 
-  try {
-    const result = await withCache(
-      c.env.NICO_CACHE,
-      `nicoad-history:${videoId}:${offsetId ?? "start"}`,
-      NICOAD_HISTORY_TTL_SECONDS,
-      refresh,
-      () => fetchNicoadHistoryChunk(videoId, offsetId),
-    );
-    return c.json({
-      histories: result.payload.histories,
-      cachedAt: result.cachedAt,
-      fromCache: result.fromCache,
-      // 継続カーソルは未完了時のみ含める（AH-3。フロントの厳格パースを壊さないため）
-      ...(result.payload.nextOffsetId !== undefined
-        ? { nextOffsetId: result.payload.nextOffsetId }
-        : {}),
-    });
-  } catch (error) {
-    logError("api.video.nicoad-history", error, { method: c.req.method, path: c.req.path });
-    return c.json({ error: errorMessage(error) }, 500);
-  }
+    try {
+      const result = await withCache(
+        c.env.NICO_CACHE,
+        `${cacheKeyPrefix}:${videoId}:${offsetId ?? "start"}`,
+        ttlSeconds,
+        refresh,
+        () => loader(videoId, offsetId),
+      );
+      return c.json({
+        histories: result.payload.histories,
+        cachedAt: result.cachedAt,
+        fromCache: result.fromCache,
+        // 継続カーソルは未完了時のみ含める（AH-3, GH-3。フロントの厳格パースを壊さないため）
+        ...(result.payload.nextOffsetId !== undefined
+          ? { nextOffsetId: result.payload.nextOffsetId }
+          : {}),
+      });
+    } catch (error) {
+      logError(logContext, error, { method: c.req.method, path: c.req.path });
+      return c.json({ error: errorMessage(error) }, 500);
+    }
+  });
+}
+
+// 仕様: AH-1〜AH-8
+registerKokenHistoryRoute({
+  path: "/api/video/nicoad-history",
+  cacheKeyPrefix: "nicoad-history",
+  ttlSeconds: NICOAD_HISTORY_TTL_SECONDS,
+  loader: fetchNicoadHistoryChunk,
+  logContext: "api.video.nicoad-history",
+});
+
+// 仕様: GH-1〜GH-10
+registerKokenHistoryRoute({
+  path: "/api/video/gift-history",
+  cacheKeyPrefix: "gift-history",
+  ttlSeconds: GIFT_HISTORY_TTL_SECONDS,
+  loader: fetchGiftHistoryChunk,
+  logContext: "api.video.gift-history",
 });
 
 // 仕様: UV-1〜UV-6（エラーボディは現行互換のプレーンテキスト）
